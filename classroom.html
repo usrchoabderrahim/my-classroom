@@ -68,6 +68,14 @@ textarea{width:100%;min-height:90px;resize:vertical}
 #status{min-height:1.4em;font-size:13px;color:var(--muted)}
 #status.err{color:var(--bad)}
 #notesBox{font:12px/1.5 var(--f-mono);min-height:140px}
+.msg .tokens{font:400 12px var(--f-body);color:var(--muted);font-variant-numeric:tabular-nums}
+.seat .model{font-size:12px;font-weight:600;color:var(--c)}
+#mic[aria-pressed="true"]{background:var(--bad);border-color:var(--bad);color:var(--on)}
+details.panel{display:block}
+details summary{cursor:pointer;font:700 15px var(--f-head)}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:5px 12px 5px 0;border-bottom:1px solid var(--line);vertical-align:top}
 @media (max-width:760px){.cols{grid-template-columns:minmax(0,1fr)}.seats{grid-template-columns:minmax(0,1fr)}}
 </style>
 
@@ -78,9 +86,9 @@ textarea{width:100%;min-height:90px;resize:vertical}
   </div>
 
   <div class="seats">
-    <div class="seat teacher" id="seat-teacher"><div class="badge" aria-hidden="true">T</div><div><h3>Teacher</h3><p class="muted">Plans, explains, checks your work</p></div></div>
-    <div class="seat sharp" id="seat-sharp"><div class="badge" aria-hidden="true">A</div><div><h3>Ada, sharp student</h3><p class="muted">Finds what was missed. Haiku requested.</p></div></div>
-    <div class="seat curious" id="seat-curious"><div class="badge" aria-hidden="true">B</div><div><h3>Bo, curious student</h3><p class="muted">Simple questions, some smart. Haiku requested.</p></div></div>
+    <div class="seat teacher" id="seat-teacher"><div class="badge" aria-hidden="true">T</div><div><h3>Teacher</h3><p class="muted">Plans, explains, checks your work</p><p class="model" id="model-teacher"></p></div></div>
+    <div class="seat sharp" id="seat-sharp"><div class="badge" aria-hidden="true">A</div><div><h3>Ada, sharp student</h3><p class="muted">Finds what was missed</p><p class="model" id="model-sharp"></p></div></div>
+    <div class="seat curious" id="seat-curious"><div class="badge" aria-hidden="true">B</div><div><h3>Bo, curious student</h3><p class="muted">Simple questions, some smart</p><p class="model" id="model-curious"></p></div></div>
   </div>
 
   <div class="bar">
@@ -151,15 +159,28 @@ textarea{width:100%;min-height:90px;resize:vertical}
       </div>
       <div class="modes" id="modes" role="group" aria-label="Who are you talking to"></div>
       <textarea id="box" aria-label="Your message" maxlength="12000"></textarea>
+      <p class="muted" id="micLive" aria-live="polite"></p>
       <div class="bar">
+        <button id="mic" aria-pressed="false" hidden>Speak my answer</button>
         <button class="primary" id="send">Send</button>
         <button id="next">Next part</button>
       </div>
+      <p class="muted" id="micNote">Checking the microphone…</p>
     </section>
   </div>
 
   <div class="bar"><button id="stop" hidden>Stop waiting</button><p id="status" role="status"></p></div>
   <textarea id="notesBox" readonly hidden aria-label="Lesson notes"></textarea>
+  <details class="panel" id="usage">
+    <summary>Models and estimated tokens</summary>
+    <p class="muted">A token is a small piece of text that a model reads or writes. This page is not told the real token count. These numbers are estimates: about 4 characters of English make 1 token. Other languages can differ a lot. They leave out hidden platform text and any thinking the model does, so real use is higher.</p>
+    <p id="totals"></p>
+    <div class="scroll"><table>
+      <thead><tr><th>Who</th><th>For</th><th>Model reported</th><th>Sent (about)</th><th>Received (about)</th></tr></thead>
+      <tbody id="usageRows"></tbody>
+    </table></div>
+    <p class="muted">The table shows up to 15 recent requests.</p>
+  </details>
   <p class="muted">The teacher and classmates are AI and can be wrong. Check important facts. Code you paste is read, not run. Lessons are saved only in this browser and do not sync to your chats or other devices.</p>
 </div>
 
@@ -190,7 +211,8 @@ try {
 let saveFailed = false;
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(DB)); saveFailed = false; } catch (e) { saveFailed = true; } };
 
-let sample = null, tts = null, ctl = null, busy = false, calls = 0, mode = 'answer', kind = 'topic', pdf = null;
+let sample = null, tts = null, dictation = null, ctl = null, busy = false, mode = 'answer', kind = 'topic', pdf = null, micPart = null;
+const visit = {requests:0, sent:0, got:0, log:[]};
 const lesson = () => DB.lessons.find(l => l.id === DB.current) || null;
 const part = () => { const l = lesson(); return l ? l.parts[l.part] : null; };
 
@@ -209,8 +231,51 @@ function richText(text) {
   return box;
 }
 
+/* Token numbers are estimates. The artifact runtime does not report real usage. */
+const est = text => Math.ceil(String(text || '').length / 4);
+const num = n => n.toLocaleString();
+const TIERS = {default:'balanced tier (Sonnet level)', quick:'quick tier (Haiku level)', complex:'top tier (Opus level)'};
+const modelName = r => r.modelApplied === HAIKU ? 'Haiku 5.5, confirmed' : (TIERS[r.modelTierApplied] || 'not reported');
+
+function record(who, what, prompt, text, model, failed) {
+  const row = {who, what, sent:est(prompt), got:est(text), model, failed:!!failed};
+  const add = t => { t.requests++; t.sent += row.sent; t.got += row.got; t.log.unshift(row); t.log.length = Math.min(t.log.length, 15); };
+  add(visit);
+  const l = lesson();
+  if (l) { l.usage = l.usage || {requests:0, sent:0, got:0, log:[]}; add(l.usage); }
+  renderUsage();
+  return row;
+}
+
+/* Every request to Claude goes through here, so every one is counted. */
+async function ask(who, what, prompt, options) {
+  let r;
+  try { r = await sample(prompt, Object.assign({cache:false}, options)); }
+  catch (e) { record(who, what, prompt, e && e.text, 'no model reported', true); throw e; }
+  r.use = record(who, what, prompt, r.text, modelName(r));
+  return r;
+}
+
+function renderUsage() {
+  const l = lesson(), shown = l && l.usage ? l.usage : visit;
+  const line = (label, t) => label + ': ' + t.requests + (t.requests === 1 ? ' request' : ' requests') + ', about ' + num(t.sent) + ' tokens sent and ' + num(t.got) + ' received.';
+  $('calls').textContent = 'This visit: ' + visit.requests + (visit.requests === 1 ? ' request' : ' requests') + ', about ' + num(visit.sent + visit.got) + ' tokens';
+  $('totals').textContent = line('This visit', visit) + (l && l.usage ? ' ' + line('This lesson in total', l.usage) : '');
+  $('usageRows').replaceChildren(...shown.log.map(row => {
+    const tr = el('tr');
+    [NAMES[row.who], row.what + (row.failed ? ' (failed or stopped)' : ''), row.model, num(row.sent), num(row.got)].forEach(v => tr.append(el('td', '', v)));
+    return tr;
+  }));
+  const before = {teacher:'Asks for the balanced tier', sharp:'Asks for Haiku 5.5', curious:'Asks for Haiku 5.5'};
+  Object.keys(before).forEach(who => {
+    const last = visit.log.find(row => row.who === who && !row.failed);
+    $('model-' + who).textContent = last ? 'Last reply: ' + last.model : before[who] + ' (no reply yet)';
+  });
+}
+
 function render() {
   const l = lesson();
+  renderUsage();
   $('setup').hidden = !!l; $('room').hidden = !l;
   $('stop').hidden = !busy;
   if (!l) return renderDesk();
@@ -230,7 +295,7 @@ function render() {
   $('teach').hidden = taught; $('teach').disabled = busy || !sample;
   $('log').replaceChildren(...p.log.map(messageNode));
   renderModes();
-  ['callSharp','callCurious','simpler','send'].forEach(id => $(id).disabled = busy || !sample || !taught);
+  ['callSharp','callCurious','simpler','send','mic'].forEach(id => $(id).disabled = busy || !sample || !taught);
   $('next').disabled = busy || l.part === l.parts.length - 1;
   $('leave').disabled = busy;
 }
@@ -264,7 +329,6 @@ function messageNode(m) {
   const d = el('div', 'msg ' + m.who), who = el('div', 'who');
   who.append(NAMES[m.who]);
   if (m.verdict && VERDICTS[m.verdict]) who.append(el('span', 'verdict', VERDICTS[m.verdict]));
-  if (m.model) who.append(el('small', '', m.model));
   if (tts && m.who !== 'you' && !m.streaming) { const b = el('button', 'mini', 'Play'); b.onclick = () => speak(m, true); who.append(b); }
   if ((m.who === 'sharp' || m.who === 'curious') && !m.streaming) {
     const b = el('button', 'mini', 'Teacher, check this'); b.disabled = busy || !sample; b.onclick = () => teacherChecks(m); who.append(b);
@@ -272,6 +336,8 @@ function messageNode(m) {
   const body = el('div', 'body'); body.append(richText(m.text));
   if (m.check) body.append(el('p', 'check', 'Your turn: ' + m.check));
   d.append(who, body);
+  if (m.who === 'you') d.append(el('p', 'tokens', 'Your words: about ' + num(est(m.text)) + ' tokens'));
+  else if (m.use) d.append(el('p', 'tokens', 'Model: ' + m.use.model + '. This request: about ' + num(m.use.sent) + ' tokens sent, ' + num(m.use.got) + ' received.'));
   return d;
 }
 
@@ -294,7 +360,7 @@ function speak(m, forced) {
   const line = {text:(m.text + (m.check ? ' Your turn. ' + m.check : '')).slice(0, 2000), voice:VOICES[m.who] || 'buttery'};
   const playing = forced ? tts.speak([line]) : tts.add([line]);
   playing.catch(e => {
-    if (!e || e.code === 'stopped') return;
+    if (!e || e.code === 'stopped' || e.code === 'busy') return;
     if (e.code === 'no_gesture') setStatus('Press Play to hear this.');
     else if (e.code === 'not_granted' || e.code === 'unavailable') setStatus('Voice is off or unavailable. The text is all here.', true);
     else setStatus('Voice could not play just now. The text is all here.', true);
@@ -326,10 +392,16 @@ async function run(job) {
   busy = false; ctl = null; live(null); save(); render();
   if (saveFailed) setStatus('This browser could not save your lessons. Copy your notes, or delete old lessons.', true);
 }
-function counted() { calls++; $('calls').textContent = 'Claude requests this visit: ' + calls; }
-async function askJSON(prompt, signal) {
-  counted();
-  return sample.json(prompt, {modelTier:'default', cache:false, signal});
+function parseJSON(text) {
+  const s = String(text).trim();
+  try { return JSON.parse(s); } catch (e) {}
+  try { return JSON.parse(s.slice(s.indexOf('{'), s.lastIndexOf('}') + 1)); } catch (e) {}
+  throw {code:'invalid_json'};
+}
+/* Uses sample() and not sample.json(), because only sample() reports which model tier answered. */
+async function askJSON(what, prompt, signal) {
+  const r = await ask('teacher', what, prompt + '\n\nA program reads your reply. Output only valid JSON, with new lines inside strings written as \\n.', {modelTier:'default', signal});
+  return {data:parseJSON(r.text), use:r.use};
 }
 const isText = s => typeof s === 'string' && s.trim().length > 0;
 
@@ -359,12 +431,13 @@ async function makeLesson(goal, text, level, signal) {
   live('teacher'); setStatus('The teacher is planning your lesson. This can take up to a minute.');
   const passages = kind === 'material' ? toPassages(text) : [];
   const shape = '{"title":"short lesson name","parts":[{"title":"short part name","goal":"one sentence: what the learner can do after it","passages":[1,2]}]}';
-  const d = await askJSON(TEACHER + ' ' + KIND_RULES[kind] + '\n\nPlan one lesson for a learner who is ' + LEVELS[level] + '. Use 4 to 8 small parts in teaching order. If the subject is too big for one lesson, plan only its first stage and say so in the title.' + (kind === 'project' ? ' Order the parts as the engineering work: requirements first, then the main design choices, building, testing and shipping.' : '') + '\n\nWhat the learner asked for:\n"""' + (goal || 'Teach me this material.') + '"""' + (passages.length ? '\n\nStudy material, in numbered passages. For each part list the numbers of the passages it needs, at most 4.\n' + passages.map((x, i) => '[Passage ' + (i+1) + ']\n' + x).join('\n\n') : '') + '\n\nReply with only JSON shaped like ' + shape + (passages.length ? '' : ' with an empty passages list.'), signal);
+  const {data:d, use:planUse} = await askJSON('Lesson plan', TEACHER + ' ' + KIND_RULES[kind] + '\n\nPlan one lesson for a learner who is ' + LEVELS[level] + '. Use 4 to 8 small parts in teaching order. If the subject is too big for one lesson, plan only its first stage and say so in the title.' + (kind === 'project' ? ' Order the parts as the engineering work: requirements first, then the main design choices, building, testing and shipping.' : '') + '\n\nWhat the learner asked for:\n"""' + (goal || 'Teach me this material.') + '"""' + (passages.length ? '\n\nStudy material, in numbered passages. For each part list the numbers of the passages it needs, at most 4.\n' + passages.map((x, i) => '[Passage ' + (i+1) + ']\n' + x).join('\n\n') : '') + '\n\nReply with only JSON shaped like ' + shape + (passages.length ? '' : ' with an empty passages list.'), signal);
   if (!d || !isText(d.title) || !Array.isArray(d.parts) || !d.parts.length || !d.parts.every(x => x && isText(x.title))) throw {code:'invalid_json'};
   const l = {
     id:Date.now().toString(36), kind, level, goal, title:d.title.slice(0, 90), passages, part:0, curiousTurn:0, autoTurn:0,
     parts:d.parts.slice(0, 8).map(x => ({title:String(x.title).slice(0, 90), goal:String(x.goal || ''), refs:(Array.isArray(x.passages) ? x.passages : []).filter(n => Number.isInteger(n) && n >= 1 && n <= passages.length).slice(0, 4), say:'', check:'', good:'', verdict:'', log:[]}))
   };
+  l.usage = {requests:1, sent:planUse.sent, got:planUse.got, log:[planUse]};
   DB.lessons.unshift(l); DB.current = l.id; mode = 'answer'; save(); render();
   return l;
 }
@@ -389,29 +462,29 @@ async function teachPart(signal) {
   live('teacher'); setStatus('The teacher is preparing this part. This can take up to a minute.');
   const earlier = l.parts.slice(0, l.part).filter(x => x.say).map(x => x.title + (x.verdict ? ' (' + VERDICTS[x.verdict] + ')' : '')).join('; ');
   const notes = l.kind === 'project' ? l.parts.slice(0, l.part).flatMap(x => x.log.filter(m => m.who === 'you').slice(-2).map(m => x.title + ': ' + m.text.slice(0, 500))).slice(-8).join('\n') : '';
-  const d = await askJSON(brief() + 'Parts already covered: ' + (earlier || 'none') + (notes ? '\nWhat the learner said and decided earlier:\n' + notes : '') + '\n\nTeach this part now. Reply with only JSON shaped like {"explanation":"...","check":"...","key":"..."}. explanation is at most 220 words, one small idea at a time with a concrete example; put any code between triple backticks. check is ONE question or small task that makes the learner think or write, not repeat. key is a short private note of what a good answer includes.', signal);
+  const {data:d, use} = await askJSON('Teaching a part', brief() + 'Parts already covered: ' + (earlier || 'none') + (notes ? '\nWhat the learner said and decided earlier:\n' + notes : '') + '\n\nTeach this part now. Reply with only JSON shaped like {"explanation":"...","check":"...","key":"..."}. explanation is at most 220 words, one small idea at a time with a concrete example; put any code between triple backticks. check is ONE question or small task that makes the learner think or write, not repeat. key is a short private note of what a good answer includes.', signal);
   if (!d || !isText(d.explanation) || !isText(d.check)) throw {code:'invalid_json'};
   p.say = d.explanation; p.check = d.check; p.good = String(d.key || '');
-  const m = {who:'teacher', text:p.say, check:p.check, fixed:true};
+  const m = {who:'teacher', text:p.say, check:p.check, fixed:true, use};
   p.log.unshift(m); setStatus(''); save(); render(); speak(m);
 }
 
 async function teacherSay(prompt, signal) {
   live('teacher'); setStatus('The teacher is thinking…');
   const p = part(), m = {who:'teacher', text:'…', streaming:true};
-  p.log.push(m); render(); counted();
+  p.log.push(m); render();
   try {
-    const r = await sample(prompt, {modelTier:'default', cache:false, signal, onText:({text}) => { m.text = text; render(); }});
-    m.text = r.text + (r.truncated ? ' (cut short)' : ''); delete m.streaming; setStatus(''); speak(m);
+    const r = await ask('teacher', 'Teacher reply', prompt, {modelTier:'default', signal, onText:({text}) => { m.text = text; render(); }});
+    m.text = r.text + (r.truncated ? ' (cut short)' : ''); m.use = r.use; delete m.streaming; setStatus(''); speak(m);
   } catch (e) { p.log.splice(p.log.indexOf(m), 1); throw e; }
 }
 
 async function grade(answer, signal) {
   live('teacher'); setStatus('The teacher is reading your answer…');
   const p = part();
-  const d = await askJSON(brief() + 'A good answer includes: ' + p.good + '\n\nThe learner now answers the check question:\n"""' + answer + '"""\n\nJudge the meaning, not the wording or grammar. If it is code, review it by reading it: check correctness, edge cases and clarity. If your own note about a good answer is wrong, trust the facts over the note. Reply with only JSON shaped like {"verdict":"partly","reply":"..."}. verdict is "got_it", "partly" or "not_yet". reply is at most 130 words. For got_it, say what was right and add one useful real-world point. Otherwise say what was right, give one hint, and ask them to try again without giving the full answer.', signal);
+  const {data:d, use} = await askJSON('Checking your answer', brief() + 'A good answer includes: ' + p.good + '\n\nThe learner now answers the check question:\n"""' + answer + '"""\n\nJudge the meaning, not the wording or grammar. If it is code, review it by reading it: check correctness, edge cases and clarity. If your own note about a good answer is wrong, trust the facts over the note. Reply with only JSON shaped like {"verdict":"partly","reply":"..."}. verdict is "got_it", "partly" or "not_yet". reply is at most 130 words. For got_it, say what was right and add one useful real-world point. Otherwise say what was right, give one hint, and ask them to try again without giving the full answer.', signal);
   if (!d || !isText(d.reply) || !Object.hasOwn(VERDICTS, d.verdict)) throw {code:'invalid_json'};
-  const m = {who:'teacher', text:d.reply, verdict:d.verdict};
+  const m = {who:'teacher', text:d.reply, verdict:d.verdict, use};
   p.log.push(m);
   if (p.verdict !== 'got_it') p.verdict = d.verdict;
   setStatus(''); render(); speak(m);
@@ -431,11 +504,10 @@ async function classmate(who, signal) {
   live(who); setStatus(NAMES[who] + ' is raising a hand…');
   const l = lesson(), p = part(), prompt = classmatePrompt(who);
   const m = {who, text:'…', streaming:true};
-  p.log.push(m); render(); counted();
+  p.log.push(m); render();
   try {
-    const r = await sample(prompt, {model:HAIKU, modelTier:'quick', cache:false, signal, onText:({text}) => { m.text = text; render(); }});
-    m.text = r.text; delete m.streaming;
-    m.model = r.modelApplied === HAIKU ? 'answered by Haiku' : 'answered on the ' + r.modelTierApplied + ' tier';
+    const r = await ask(who, 'Classmate turn', prompt, {model:HAIKU, modelTier:'quick', signal, onText:({text}) => { m.text = text; render(); }});
+    m.text = r.text; m.use = r.use; delete m.streaming;
     if (who === 'curious') l.curiousTurn++;
     mode = 'reply'; setStatus(NAMES[who] + ' is waiting. Try replying before you ask the teacher.'); speak(m);
   } catch (e) { p.log.splice(p.log.indexOf(m), 1); throw e; }
@@ -455,7 +527,49 @@ $('start').onclick = () => {
 };
 $('teach').onclick = () => { hush(); run(teachPart); };
 
+/* Microphone. The platform turns speech into text; this page only receives the words. */
+const stopMic = () => dictation && dictation.active() ? dictation.stop().catch(() => {}) : Promise.resolve();
+const MIC_ERRORS = {
+  not_granted:'The microphone was not allowed. You can type instead.',
+  dismissed:'You closed the microphone question. Press the button to try again.',
+  unavailable:'The microphone is not available here. You can type instead.',
+  rate_limited:'The microphone is busy. Try again shortly.'
+};
+$('mic').onclick = () => {
+  if (!dictation) return;
+  if (dictation.active()) { stopMic(); return; }
+  hush(); micPart = part();
+  /* start() must be called directly from the click, with nothing awaited before it. */
+  dictation.start().catch(e => {
+    if (e && e.code === 'stopped') return;
+    setStatus((e && MIC_ERRORS[e.code]) || 'The microphone failed. You can type instead.', true);
+    if (e && (e.code === 'not_granted' || e.code === 'unavailable')) $('mic').hidden = true;
+  });
+};
+function setUpMic(d) {
+  dictation = d;
+  $('mic').hidden = !d;
+  $('micNote').textContent = d ? 'Press the button, speak, then check the text before you press Send.' : 'No microphone in this view. You can type, or open this page on claude.ai in Chrome or Edge.';
+  if (!d) return;
+  d.onPartial(({text}) => { $('micLive').textContent = text && part() === micPart ? 'Hearing: ' + text : ''; });
+  d.onFinal(({text}) => {
+    if (part() !== micPart) return;
+    const box = $('box');
+    box.value = (box.value ? box.value + text : text.replace(/^\s+/, '')).slice(0, 12000);
+  });
+  d.onState(({state}) => {
+    const on = state !== 'idle';
+    $('mic').setAttribute('aria-pressed', String(on));
+    $('mic').textContent = on ? 'Stop microphone' : 'Speak my answer';
+    if (!on) $('micLive').textContent = '';
+  });
+}
+
 $('send').onclick = () => {
+  if (dictation && dictation.active()) { stopMic().then(send); return; }
+  send();
+};
+function send() {
   const text = $('box').value.trim();
   if (!text) { setStatus('Type something first. A guess is fine.'); return; }
   const sending = mode, mate = lastClassmate();
@@ -479,10 +593,10 @@ $('send').onclick = () => {
       l.autoTurn++;
     }
   });
-};
-$('callSharp').onclick = () => { hush(); run(s => classmate('sharp', s)); };
-$('callCurious').onclick = () => { hush(); run(s => classmate('curious', s)); };
-$('simpler').onclick = () => { hush(); run(s => teacherSay(brief() + 'The learner says "I don\'t understand". Explain this part again more simply, with one everyday example, in at most 150 words. Do not answer your check question for them.', s)); };
+}
+$('callSharp').onclick = () => { stopMic(); hush(); run(s => classmate('sharp', s)); };
+$('callCurious').onclick = () => { stopMic(); hush(); run(s => classmate('curious', s)); };
+$('simpler').onclick = () => { stopMic(); hush(); run(s => teacherSay(brief() + 'The learner says "I don\'t understand". Explain this part again more simply, with one everyday example, in at most 150 words. Do not answer your check question for them.', s)); };
 function teacherChecks(m) {
   hush();
   run(s => teacherSay(brief() + NAMES[m.who] + ' said: """' + m.text + '"""\nThe learner asks you to check it. In at most 140 words, say what is right or wrong in it, and answer any question it contains.', s));
@@ -492,7 +606,7 @@ $('hush').onclick = hush;
 
 function goTo(i) {
   if (busy) return;
-  hush(); lesson().part = i; mode = 'answer'; $('box').value = ''; setStatus(''); render(); save();
+  micPart = null; stopMic(); hush(); lesson().part = i; mode = 'answer'; $('box').value = ''; setStatus(''); render(); save();
 }
 $('next').onclick = () => {
   const l = lesson();
@@ -502,7 +616,7 @@ $('next').onclick = () => {
   if (!part().say) run(teachPart);
   else if ($('voice').checked) speak(part().log[0], true);
 };
-$('leave').onclick = () => { hush(); DB.current = null; setStatus(''); $('notesBox').hidden = true; $('box').value = ''; render(); save(); };
+$('leave').onclick = () => { micPart = null; stopMic(); hush();DB.current = null; setStatus(''); $('notesBox').hidden = true; $('box').value = ''; render(); save(); };
 $('voice').onchange = () => {
   const p = part();
   if ($('voice').checked) { if (p && p.log.length) speak(p.log[p.log.length - 1], true); }
@@ -592,6 +706,7 @@ use('sample').then(s => {
   if (!sample) $('noAI').textContent = 'Claude is not available in this view, so you cannot start or continue a class here. Open this page on claude.ai while signed in.';
   render();
 });
+use('dictation').then(setUpMic);
 use('tts').then(t => {
   tts = t || null;
   if (tts) {

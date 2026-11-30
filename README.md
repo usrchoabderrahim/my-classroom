@@ -23,7 +23,16 @@ If you open the file directly from your computer, you can see the screen, but th
 - Answer checks: "Got it", "Partly there" or "Not yet"
 - PDF page selection, up to 30,000 characters per lesson
 - Optional voice, where the viewer supports it
+- A microphone button to speak your answer, where the viewer supports it
+- Under each message, the reported model and an estimate of the tokens
+- A table of recent requests, with totals for the visit and the lesson
 - Several saved lessons, kept in your browser
+
+## About the token numbers
+
+The artifact runtime does not report real token counts, so the app estimates them at about 4 characters per token. The estimate is rougher for languages other than English. It leaves out hidden platform text and any model thinking, so real use is higher.
+
+For models, the app asks for the balanced tier for the teacher and for Haiku 5.5 for the classmates. It shows what the runtime reports back. For the teacher, that is the tier, not the exact model version.
 
 ## Limits
 
@@ -45,3 +54,19 @@ Everything is in `classroom.html`:
 | `classmatePrompt`, `classmate` | Ada and Bo |
 | `toPassages`, `readPages` | Long material and PDFs |
 | `speak` | Voice |
+| `setUpMic` | Microphone |
+| `ask`, `record`, `renderUsage` | Every request to Claude, and the token estimates |
+
+## Edit it yourself
+
+1. Open `classroom.html` in any code editor.
+2. Make one small change, such as a color in `:root` or the text of a button. The dark theme colors are set separately, just below.
+3. Open the file in a browser to check how it looks. The AI, voice and microphone do not work from a local file.
+4. To use your change with the AI, publish the file as a Claude artifact. In Claude Code, ask it to publish `classroom.html`, and give it your artifact link if you want to keep the same one. The page needs the `sample`, `tts` and `dictation` capabilities.
+5. Save your work with Git: `git add -A`, then `git commit -m "describe your change"`.
+
+Good first exercises:
+
+- Change a classmate's personality in `classmatePrompt`.
+- Change how many parts a lesson can have in `makeLesson`.
+- Add a third classmate.
