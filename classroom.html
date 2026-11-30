@@ -49,6 +49,9 @@ textarea{width:100%;min-height:90px;resize:vertical}
 #saved{display:flex;flex-direction:column;gap:6px;list-style:none;margin:0;padding:0}
 #saved li{display:flex;gap:6px}
 #saved li button:first-child{flex:1;text-align:left;min-width:0;overflow-wrap:anywhere}
+#saved{max-height:420px;overflow:auto}
+#sync{font-size:14px}
+#sync.warn{border-color:var(--bad)}
 #plan{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
 #plan button{width:100%;text-align:left;border-width:0 0 0 4px;border-radius:0;background:transparent;display:flex;gap:8px;font-size:13px}
 #plan button span{font-family:var(--f-mono)}
@@ -98,11 +101,18 @@ th,td{text-align:left;padding:5px 12px 5px 0;border-bottom:1px solid var(--line)
     <span class="muted" id="voiceNote">Checking voice…</span>
   </div>
   <p class="notice" id="noAI">Connecting to Claude…</p>
+  <div class="notice bar" id="sync">
+    <span id="syncText" role="status">Checking GitHub…</span>
+    <button id="connect" hidden>Load history from GitHub</button>
+    <button id="retrySave" hidden>Retry save</button>
+    <button id="moveOld" hidden></button>
+  </div>
 
   <!-- Start desk -->
   <div id="setup" class="cols">
     <section class="panel" aria-label="Your lessons">
-      <h2>Your lessons</h2>
+      <h2>Lesson history</h2>
+      <button id="refresh" hidden>Reload history</button>
       <ul id="saved"></ul>
       <p class="muted" id="noSaved">Lessons you start will be listed here.</p>
     </section>
@@ -156,6 +166,8 @@ th,td{text-align:left;padding:5px 12px 5px 0;border-bottom:1px solid var(--line)
         <button id="callSharp">Hear from Ada</button>
         <button id="callCurious">Hear from Bo</button>
         <button id="simpler">I don't understand</button>
+        <button id="newQuestion">New question</button>
+        <button id="restart">Start this part over</button>
       </div>
       <div class="modes" id="modes" role="group" aria-label="Who are you talking to"></div>
       <textarea id="box" aria-label="Your message" maxlength="12000"></textarea>
@@ -181,7 +193,7 @@ th,td{text-align:left;padding:5px 12px 5px 0;border-bottom:1px solid var(--line)
     </table></div>
     <p class="muted">The table shows up to 15 recent requests.</p>
   </details>
-  <p class="muted">The teacher and classmates are AI and can be wrong. Check important facts. Code you paste is read, not run. Lessons are saved only in this browser and do not sync to your chats or other devices.</p>
+  <p class="muted">The teacher and classmates are AI and can be wrong. Check important facts. Code you paste is read, not run. Lesson history is saved in your private GitHub repo, not in this browser. Each save is one GitHub commit, so don't paste passwords or keys.</p>
 </div>
 
 <script>
@@ -200,16 +212,190 @@ const KEY = 'my-classroom-v2';
 const LIMIT = 30000, BLOCK = 1500;
 const $ = id => document.getElementById(id);
 
+/* Lessons live in memory while the page is open, and in a private GitHub repo.
+   Nothing new is written to browser storage. Lessons that an older version saved
+   in this browser are read once, so they can be moved to GitHub and then removed. */
 let DB = {lessons:[], current:null};
+const oldIds = new Set();
 try {
   const saved = JSON.parse(localStorage.getItem(KEY));
   if (saved && Array.isArray(saved.lessons)) {
-    DB = saved;
-    DB.lessons.forEach(l => l.parts.forEach(p => { p.log = p.log.filter(m => !m.streaming); }));
+    DB.lessons = saved.lessons;
+    DB.lessons.forEach(l => { oldIds.add(l.id); l.parts.forEach(p => { p.log = p.log.filter(m => !m.streaming); }); });
   }
 } catch (e) {}
-let saveFailed = false;
-const save = () => { try { localStorage.setItem(KEY, JSON.stringify(DB)); saveFailed = false; } catch (e) { saveFailed = true; } };
+
+/* GitHub history, through the viewer's own "GitHub" connector. The page never sees a password or token. */
+const SERVER = 'GitHub', REPO = 'my-classroom-history';
+const SESSION = Math.random().toString(36).slice(2, 10);
+const gh = {mcp:null, owner:'', state:'checking', files:[], message:'', saveError:'', saving:false};
+const syncInfo = new Map();   /* lesson id -> {path, rev, writer, snap} for what GitHub holds */
+const pending = new Set();    /* lessons waiting to be saved */
+
+const newId = () => Date.now().toString(36);
+const slug = title => String(title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50) || 'lesson';
+function cleanCopy(l) {
+  return Object.assign({}, l, {parts:l.parts.map(p => Object.assign({}, p, {log:p.log.filter(m => !m.streaming)}))});
+}
+const snapshot = l => JSON.stringify(cleanCopy(l));
+
+const callGitHub = (tool, input) => gh.mcp.callTool(SERVER, tool, input, {cache:false});
+const textsOf = r => (r && Array.isArray(r.content) ? r.content : []).filter(b => b.type === 'text').map(b => b.text);
+const tryJSON = s => { try { return JSON.parse(s); } catch (e) { return undefined; } };
+const fromBase64 = s => new TextDecoder().decode(Uint8Array.from(atob(String(s).replace(/\s/g, '')), c => c.charCodeAt(0)));
+
+/* A folder comes back as a JSON list of entries. */
+function entriesOf(r) {
+  return [r && r.payload, r && r.structuredContent, ...textsOf(r).map(tryJSON)].find(Array.isArray) || null;
+}
+/* A file can come back as an attached resource, as text, or as base64. Accept only our own lesson format. */
+function savedLessonOf(r) {
+  const found = [];
+  (r && Array.isArray(r.content) ? r.content : []).forEach(b => {
+    if (!b.resource) return;
+    if (typeof b.resource.text === 'string') found.push(b.resource.text);
+    else if (b.resource.blob) { try { found.push(fromBase64(b.resource.blob)); } catch (e) {} }
+  });
+  found.push(...textsOf(r));
+  const p = r && r.payload;
+  if (typeof p === 'string') found.push(p);
+  else if (p && typeof p.content === 'string' && p.encoding === 'base64') { try { found.push(fromBase64(p.content)); } catch (e) {} }
+  else if (p) found.push(JSON.stringify(p));
+  for (const text of found) {
+    const data = tryJSON(text);
+    if (data && data.app === 'my-classroom' && validLesson(data.lesson)) return data;
+  }
+  return null;
+}
+function validLesson(l) {
+  return !!l && typeof l.id === 'string' && typeof l.title === 'string' && Array.isArray(l.passages) && Array.isArray(l.parts) && l.parts.length > 0
+    && Number.isInteger(l.part) && l.part >= 0 && l.part < l.parts.length
+    && l.parts.every(p => p && Array.isArray(p.log) && Array.isArray(p.refs) && p.log.every(m => m && Object.hasOwn(NAMES, m.who) && typeof m.text === 'string'));
+}
+
+async function getPath(path) { return callGitHub('get_file_contents', {owner:gh.owner, repo:REPO, path}); }
+async function listLessons() {
+  let result;
+  try { result = await getPath('lessons'); }
+  catch (e) {
+    /* No lessons folder yet is normal. Check the repo itself before saying so. */
+    if (!e || e.code !== 'tool_error') throw e;
+    const root = entriesOf(await getPath('/'));
+    if (root && !root.some(x => x.name === 'lessons')) return [];
+    throw e;
+  }
+  const entries = entriesOf(result);
+  if (!entries) throw {code:'bad_reply'};
+  return entries.filter(x => x && x.type === 'file' && /\.json$/.test(x.name)).map(x => ({name:x.name, path:'lessons/' + x.name, sha:x.sha}));
+}
+
+function explain(e) {
+  const code = e && e.code;
+  if (code === 'server_not_connected' || code === 'server_not_found') return 'No connector named "GitHub" is connected. Add it in Claude under Settings, Connectors.';
+  if (code === 'needs_reauth') return 'Reconnect GitHub in Claude under Settings, Connectors.';
+  if (code === 'selection_required') return 'You have more than one GitHub connector. Choose one when Claude asks.';
+  if (code === 'not_in_manifest' || code === 'blocked_by_policy' || code === 'consent_required') return 'This page is not allowed to use GitHub. Check the page permissions.';
+  if (code === 'approval_required') return 'GitHub needs your approval. Press the button again and choose Allow.';
+  if (code === 'tool_error') return 'GitHub refused the request. Check that the private repo ' + REPO + ' exists and the connector can use it. ' + String(e.message || '').slice(0, 200);
+  if (code === 'bad_reply') return 'GitHub answered in a shape this page does not understand.';
+  if (code === 'too_big') return 'This lesson is too large to save. Start a new lesson.';
+  return 'GitHub could not be reached just now.';
+}
+
+function renderSync() {
+  let text, warn = true;
+  if (gh.state === 'checking') text = 'Checking GitHub…';
+  else if (gh.state === 'none') text = 'GitHub is not available in this view. Lessons are NOT saved and will be lost if you reload or close the page.';
+  else if (gh.state === 'loading') text = 'Loading history from GitHub…';
+  else if (gh.state !== 'ready') text = (gh.message ? gh.message + ' ' : '') + 'Lessons are not saved until GitHub is connected.';
+  else if (gh.saveError) text = 'Not saved. ' + gh.saveError;
+  else if (gh.saving || pending.size) { text = 'Saving to GitHub…'; warn = false; }
+  else { text = 'GitHub history is on: ' + gh.owner + '/' + REPO + '. Changes are saved.'; warn = false; }
+  $('syncText').textContent = text;
+  $('sync').classList.toggle('warn', warn);
+  $('connect').hidden = !(gh.state === 'off' || gh.state === 'error');
+  $('retrySave').hidden = !(gh.state === 'ready' && gh.saveError);
+  $('refresh').hidden = gh.state !== 'ready';
+  $('moveOld').hidden = !(gh.state === 'ready' && oldIds.size);
+  $('moveOld').textContent = 'Move ' + oldIds.size + ' lessons saved in this browser to GitHub';
+}
+
+async function connectGitHub() {
+  if (!gh.mcp || gh.state === 'loading') return;
+  gh.state = 'loading'; gh.message = ''; renderSync();
+  try {
+    const me = await callGitHub('get_me', {});
+    const info = [me.payload, me.structuredContent, ...textsOf(me).map(tryJSON)].find(x => x && (x.login || x.Login));
+    if (!info) throw {code:'bad_reply'};
+    gh.owner = info.login || info.Login;
+    gh.files = await listLessons();
+    gh.state = 'ready';
+  } catch (e) { gh.state = 'error'; gh.message = explain(e); }
+  render();
+  /* Anything made while GitHub was off, except old browser lessons, is saved now. */
+  if (gh.state === 'ready') DB.lessons.filter(l => !oldIds.has(l.id)).forEach(queueSave);
+}
+
+function queueSave(l) {
+  if (!l) return;
+  const info = syncInfo.get(l.id);
+  if (info && info.snap === snapshot(l)) return;
+  pending.add(l); gh.saveError = '';
+  flushSaves();
+}
+const save = () => queueSave(lesson());
+
+async function saveOne(l) {
+  let copy = cleanCopy(l);
+  let info = syncInfo.get(l.id);
+  if (info && info.snap === JSON.stringify(copy)) return;
+  const entries = await listLessons();
+  let path = info ? info.path : 'lessons/' + l.id + '--' + slug(l.title) + '.json';
+  let entry = entries.find(x => x.path === path), remoteRev = 0;
+  if (entry) {
+    const remote = savedLessonOf(await getPath(path));
+    if (!remote) throw {code:'bad_reply'};
+    remoteRev = remote.rev;
+    const ours = remote.writer === SESSION || (info && remote.rev === info.rev && remote.writer === info.writer);
+    if (!ours) {
+      /* Changed somewhere else since it was opened. Keep both, never overwrite. */
+      const wasCurrent = DB.current === l.id;
+      l.id = newId(); l.title = l.title.slice(0, 80) + ' (copy)';
+      if (wasCurrent) DB.current = l.id;
+      copy = cleanCopy(l); info = null; entry = null; remoteRev = 0;
+      path = 'lessons/' + l.id + '--' + slug(l.title) + '.json';
+      if (wasCurrent) render();   /* shows the new "(copy)" title */
+      setStatus('This lesson was changed elsewhere, so your version is being saved as a copy.');
+    }
+  }
+  const rev = Math.max(remoteRev, info ? info.rev : 0) + 1;
+  const content = JSON.stringify({app:'my-classroom', version:1, rev, writer:SESSION, lesson:copy}, null, 1);
+  if (content.length > 900000) throw {code:'too_big'};
+  const input = {owner:gh.owner, repo:REPO, path, branch:'main', message:'Save lesson: ' + copy.title, content};
+  if (entry) input.sha = entry.sha;
+  await callGitHub('create_or_update_file', input);
+  syncInfo.set(copy.id, {path, rev, writer:SESSION, snap:JSON.stringify(copy)});
+  if (!gh.files.some(x => x.path === path)) gh.files.push({name:path.slice(8), path});
+}
+
+async function flushSaves() {
+  if (gh.saving || gh.state !== 'ready') { renderSync(); return; }
+  gh.saving = true; renderSync();
+  while (pending.size && !gh.saveError) {
+    const l = pending.values().next().value;
+    pending.delete(l);   /* removed first, so a change made during the save queues it again */
+    try { await saveOne(l); }
+    catch (e) { pending.add(l); gh.saveError = explain(e); }
+  }
+  gh.saving = false;
+  /* Browser copies are removed only when nothing is waiting and nothing failed. */
+  if (oldIds.size && !pending.size && !gh.saveError && [...oldIds].every(id => syncInfo.has(id) || !DB.lessons.some(l => l.id === id))) {
+    oldIds.clear();
+    try { localStorage.removeItem(KEY); } catch (e) {}
+  }
+  renderSync();
+  if (!lesson() && !busy) render();
+}
 
 let sample = null, tts = null, dictation = null, ctl = null, busy = false, mode = 'answer', kind = 'topic', pdf = null, micPart = null;
 const visit = {requests:0, sent:0, got:0, log:[]};
@@ -295,27 +481,48 @@ function render() {
   $('teach').hidden = taught; $('teach').disabled = busy || !sample;
   $('log').replaceChildren(...p.log.map(messageNode));
   renderModes();
-  ['callSharp','callCurious','simpler','send','mic'].forEach(id => $(id).disabled = busy || !sample || !taught);
+  ['callSharp','callCurious','simpler','send','mic','newQuestion'].forEach(id => $(id).disabled = busy || !sample || !taught);
+  $('restart').disabled = busy || !taught;
   $('next').disabled = busy || l.part === l.parts.length - 1;
   $('leave').disabled = busy;
 }
 
+/* A lesson id is the time it was made, so it also gives the date. */
+const dateOf = id => { const d = new Date(parseInt(id, 36)); return isNaN(d) ? '' : d.toLocaleDateString(); };
+function openLesson(id) { DB.current = id; mode = 'answer'; setStatus(''); render(); }
+
+async function openFromGitHub(file) {
+  if (busy) return;
+  busy = true; render(); setStatus('Opening the lesson from GitHub…');
+  try {
+    const data = savedLessonOf(await getPath(file.path));
+    if (!data) throw {code:'bad_reply'};
+    const l = data.lesson;
+    DB.lessons = DB.lessons.filter(x => x.id !== l.id); DB.lessons.push(l);
+    syncInfo.set(l.id, {path:file.path, rev:data.rev, writer:data.writer, snap:snapshot(l)});
+    busy = false; openLesson(l.id);
+  } catch (e) { busy = false; render(); setStatus(explain(e), true); }
+  $('stop').hidden = true;
+}
+
 function renderDesk() {
-  $('saved').replaceChildren(...DB.lessons.map(l => {
-    const li = el('li');
+  const rows = DB.lessons.map(l => {
     const done = l.parts.filter(x => x.verdict === 'got_it').length;
-    const open = el('button', '', l.title + ' (' + done + ' of ' + l.parts.length + ' parts passed)');
-    open.disabled = busy; open.onclick = () => { DB.current = l.id; mode = 'answer'; setStatus(''); render(); save(); };
-    const del = el('button', '', 'Delete'); del.disabled = busy;
-    let armed = false;
-    del.onclick = () => {
-      if (!armed) { armed = true; del.textContent = 'Press again to delete'; return; }
-      DB.lessons = DB.lessons.filter(x => x !== l); render(); save();
-    };
-    del.onblur = () => { armed = false; del.textContent = 'Delete'; };
-    li.append(open, del); return li;
+    const note = oldIds.has(l.id) ? ', saved in this browser' : syncInfo.has(l.id) ? '' : ', not saved yet';
+    return {id:l.id, label:l.title + ' (' + done + ' of ' + l.parts.length + ' parts passed' + note + ')', open:() => openLesson(l.id)};
+  });
+  const shownPaths = new Set([...syncInfo.entries()].filter(([id]) => DB.lessons.some(l => l.id === id)).map(([, info]) => info.path));
+  gh.files.filter(f => !shownPaths.has(f.path)).forEach(f => {
+    const [id, name = ''] = f.name.replace(/\.json$/, '').split('--');
+    rows.push({id, label:(name.replace(/-/g, ' ') || 'lesson') + ' · ' + dateOf(id), open:() => openFromGitHub(f)});
+  });
+  rows.sort((a, b) => b.id.localeCompare(a.id));
+  $('saved').replaceChildren(...rows.map(row => {
+    const li = el('li'), b = el('button', '', row.label);
+    b.disabled = busy; b.onclick = row.open; li.append(b); return li;
   }));
-  $('noSaved').hidden = DB.lessons.length > 0;
+  $('noSaved').hidden = rows.length > 0;
+  renderSync();
   const k = KINDS[kind];
   document.querySelectorAll('#kinds button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.kind === kind)));
   $('goalLabel').textContent = k.label; $('goal').placeholder = k.hint;
@@ -389,8 +596,7 @@ async function run(job) {
     setStatus(ERRORS[code] || 'Something went wrong reaching Claude. Your text is kept, so you can try again.', code !== 'cancelled');
     if (code === 'not_granted' || code === 'sampling_disabled') sample = null;
   }
-  busy = false; ctl = null; live(null); save(); render();
-  if (saveFailed) setStatus('This browser could not save your lessons. Copy your notes, or delete old lessons.', true);
+  busy = false; ctl = null; live(null); render(); save();
 }
 function parseJSON(text) {
   const s = String(text).trim();
@@ -438,7 +644,7 @@ async function makeLesson(goal, text, level, signal) {
     parts:d.parts.slice(0, 8).map(x => ({title:String(x.title).slice(0, 90), goal:String(x.goal || ''), refs:(Array.isArray(x.passages) ? x.passages : []).filter(n => Number.isInteger(n) && n >= 1 && n <= passages.length).slice(0, 4), say:'', check:'', good:'', verdict:'', log:[]}))
   };
   l.usage = {requests:1, sent:planUse.sent, got:planUse.got, log:[planUse]};
-  DB.lessons.unshift(l); DB.current = l.id; mode = 'answer'; save(); render();
+  DB.lessons.unshift(l); DB.current = l.id; mode = 'answer'; render();
   return l;
 }
 
@@ -466,7 +672,7 @@ async function teachPart(signal) {
   if (!d || !isText(d.explanation) || !isText(d.check)) throw {code:'invalid_json'};
   p.say = d.explanation; p.check = d.check; p.good = String(d.key || '');
   const m = {who:'teacher', text:p.say, check:p.check, fixed:true, use};
-  p.log.unshift(m); setStatus(''); save(); render(); speak(m);
+  p.log.unshift(m); setStatus(''); render(); speak(m);
 }
 
 async function teacherSay(prompt, signal) {
@@ -601,12 +807,47 @@ function teacherChecks(m) {
   hush();
   run(s => teacherSay(brief() + NAMES[m.who] + ' said: """' + m.text + '"""\nThe learner asks you to check it. In at most 140 words, say what is right or wrong in it, and answer any question it contains.', s));
 }
+/* "Reload" tools: a fresh question, or a clean chat for this part. */
+async function newQuestion(signal) {
+  const p = part();
+  p.asked = p.asked || [p.check];
+  const {data:d, use} = await askJSON('New question', brief() + 'Questions already asked in this part:\n' + p.asked.slice(-8).join('\n') + '\n\nWrite ONE new check question or small task for this part. It must be clearly different from those and test the same goal from another angle. Reply with only JSON shaped like {"check":"...","key":"..."}. key is a short private note of what a good answer includes.', signal);
+  if (!d || !isText(d.check)) throw {code:'invalid_json'};
+  p.check = d.check; p.good = String(d.key || ''); p.asked.push(p.check);
+  const m = {who:'teacher', text:'Here is a new question.', check:p.check, use};
+  p.log.push(m); mode = 'answer'; setStatus(''); render(); speak(m);
+}
+$('newQuestion').onclick = () => { stopMic(); hush(); run(newQuestion); };
+
+let restartArmed = false;
+const disarmRestart = () => { restartArmed = false; $('restart').textContent = 'Start this part over'; };
+$('restart').onclick = () => {
+  if (busy) return;
+  if (!restartArmed) { restartArmed = true; $('restart').textContent = 'Press again to clear this chat'; return; }
+  disarmRestart(); micPart = null; stopMic(); hush();
+  const p = part();
+  p.log = p.log.filter(m => m.fixed);
+  if (p.log[0]) p.log[0].check = p.check;
+  p.verdict = ''; mode = 'answer'; $('box').value = ''; setStatus('This part is clear. Ask or answer again.'); render(); save();
+};
+$('restart').onblur = disarmRestart;
+
+$('connect').onclick = connectGitHub;
+$('retrySave').onclick = () => { gh.saveError = ''; flushSaves(); };
+$('moveOld').onclick = () => DB.lessons.filter(l => oldIds.has(l.id)).forEach(queueSave);
+$('refresh').onclick = () => {
+  if (busy || gh.saving || pending.size) { setStatus('Wait for saving to finish, then reload the history.'); return; }
+  /* Drop copies that GitHub already holds, so the next open reads the latest version. */
+  DB.lessons = DB.lessons.filter(l => !syncInfo.has(l.id) || syncInfo.get(l.id).snap !== snapshot(l));
+  connectGitHub();
+};
+
 $('stop').onclick = () => { if (ctl) ctl.abort(); hush(); };
 $('hush').onclick = hush;
 
 function goTo(i) {
   if (busy) return;
-  micPart = null; stopMic(); hush(); lesson().part = i; mode = 'answer'; $('box').value = ''; setStatus(''); render(); save();
+  micPart = null; stopMic(); hush(); lesson().part = i; mode = 'answer'; $('box').value = ''; setStatus(''); disarmRestart(); render();
 }
 $('next').onclick = () => {
   const l = lesson();
@@ -616,7 +857,7 @@ $('next').onclick = () => {
   if (!part().say) run(teachPart);
   else if ($('voice').checked) speak(part().log[0], true);
 };
-$('leave').onclick = () => { micPart = null; stopMic(); hush();DB.current = null; setStatus(''); $('notesBox').hidden = true; $('box').value = ''; render(); save(); };
+$('leave').onclick = () => { micPart = null; stopMic(); hush(); DB.current = null; setStatus(''); $('notesBox').hidden = true; $('box').value = ''; render(); };
 $('voice').onchange = () => {
   const p = part();
   if ($('voice').checked) { if (p && p.log.length) speak(p.log[p.log.length - 1], true); }
@@ -707,6 +948,15 @@ use('sample').then(s => {
   render();
 });
 use('dictation').then(setUpMic);
+use('mcp').then(async m => {
+  gh.mcp = m;
+  if (!m) { gh.state = 'none'; renderSync(); return; }
+  gh.state = 'off'; renderSync();
+  /* Load by itself only if GitHub was already allowed. Otherwise wait for a click. */
+  const permissions = await use('permissions');
+  const allowed = permissions ? await permissions.state('mcp:' + SERVER).catch(() => '') : '';
+  if (allowed === 'granted') connectGitHub();
+});
 use('tts').then(t => {
   tts = t || null;
   if (tts) {

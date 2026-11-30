@@ -26,7 +26,20 @@ If you open the file directly from your computer, you can see the screen, but th
 - A microphone button to speak your answer, where the viewer supports it
 - Under each message, the reported model and an estimate of the tokens
 - A table of recent requests, with totals for the visit and the lesson
-- Several saved lessons, kept in your browser
+- Lesson history saved in your own private GitHub repo
+- "New question" and "Start this part over" buttons
+
+## Set up lesson history
+
+1. Create a **private** GitHub repo named `my-classroom-history`, with a README so that it has a `main` branch. Keep it private: lesson files hold your answers and any study material you add.
+2. In Claude, open Settings, then Connectors, and add a custom connector named exactly `GitHub` with the URL `https://api.githubcopilot.com/mcp/`. Sign in to GitHub when asked. See [Claude's connector guide](https://claude.com/docs/connectors/custom/remote-mcp).
+3. Open the classroom, press **Load history from GitHub**, and allow it.
+
+The page declares only three GitHub tools: `get_me`, `get_file_contents` and `create_or_update_file`. It cannot delete files. The connector itself can do much more when you use it in a normal Claude chat.
+
+Each lesson is one JSON file in `lessons/`. Each save is one commit. If a lesson changed somewhere else since you opened it, the page saves your version as a copy. To remove a lesson, delete its file on GitHub.
+
+The page does not check whether the history repo is private, so check that yourself.
 
 ## About the token numbers
 
@@ -38,7 +51,7 @@ For models, the app asks for the balanced tier for the teacher and for Haiku 5.5
 
 - The teacher and classmates can be wrong. Check important facts.
 - Code you paste is reviewed by reading it. It is not run.
-- Lessons are saved only in the browser you use.
+- Lessons are saved only while the GitHub connector is working. Without it, they are lost when you reload or close the page.
 - PDFs made of scanned images have no readable text.
 
 ## Code map
@@ -55,6 +68,8 @@ Everything is in `classroom.html`:
 | `toPassages`, `readPages` | Long material and PDFs |
 | `speak` | Voice |
 | `setUpMic` | Microphone |
+| `connectGitHub`, `saveOne`, `openFromGitHub` | Lesson history on GitHub |
+| `newQuestion` | A fresh question for the current part |
 | `ask`, `record`, `renderUsage` | Every request to Claude, and the token estimates |
 
 ## Edit it yourself
@@ -62,8 +77,8 @@ Everything is in `classroom.html`:
 1. Open `classroom.html` in any code editor.
 2. Make one small change, such as a color in `:root` or the text of a button. The dark theme colors are set separately, just below.
 3. Open the file in a browser to check how it looks. The AI, voice and microphone do not work from a local file.
-4. To use your change with the AI, publish the file as a Claude artifact. In Claude Code, ask it to publish `classroom.html`, and give it your artifact link if you want to keep the same one. The page needs the `sample`, `tts` and `dictation` capabilities.
-5. Save your work with Git: `git add -A`, then `git commit -m "describe your change"`.
+4. To use your change with the AI, publish the file as a Claude artifact. In Claude Code, ask it to publish `classroom.html`, and give it your artifact link if you want to keep the same one. The page needs the `sample`, `tts` and `dictation` capabilities, and the `mcp` capability for the three GitHub tools listed above.
+5. Save your work with Git: `git add -A`, then `git commit -m "describe your change"`, then `git push`.
 
 Good first exercises:
 
