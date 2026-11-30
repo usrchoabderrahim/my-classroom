@@ -52,6 +52,13 @@ textarea{width:100%;min-height:90px;resize:vertical}
 #saved{max-height:420px;overflow:auto}
 #sync{font-size:14px}
 #sync.warn{border-color:var(--bad)}
+/* The way home stays at the top of the screen while you scroll. */
+#navbar{position:sticky;top:env(safe-area-inset-top,0px);z-index:11;background:var(--bg);padding-block:8px;border-bottom:1px solid var(--line)}
+#navbar span{font:700 14px var(--f-head);line-height:1.3;min-width:0;flex:1 1 180px;overflow-wrap:anywhere}
+#sync:not(.warn){border-color:var(--line)}
+#leave{font-weight:600;border-color:var(--ink)}
+body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset-top,0px);z-index:12;background:var(--bg)}
+#syncDetail{flex-basis:100%;font:12px/1.5 var(--f-mono);overflow-wrap:anywhere}
 #plan{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:2px}
 #plan button{width:100%;text-align:left;border-width:0 0 0 4px;border-radius:0;background:transparent;display:flex;gap:8px;font-size:13px}
 #plan button span{font-family:var(--f-mono)}
@@ -88,6 +95,11 @@ th,td{text-align:left;padding:5px 12px 5px 0;border-bottom:1px solid var(--line)
     <p class="muted" id="calls">Claude requests this visit: 0</p>
   </div>
 
+  <div class="bar" id="navbar" hidden>
+    <button id="leave">← Home: all lessons</button>
+    <span id="navTitle"></span>
+  </div>
+
   <div class="seats">
     <div class="seat teacher" id="seat-teacher"><div class="badge" aria-hidden="true">T</div><div><h3>Teacher</h3><p class="muted">Plans, explains, checks your work</p><p class="model" id="model-teacher"></p></div></div>
     <div class="seat sharp" id="seat-sharp"><div class="badge" aria-hidden="true">A</div><div><h3>Ada, sharp student</h3><p class="muted">Finds what was missed</p><p class="model" id="model-sharp"></p></div></div>
@@ -106,6 +118,7 @@ th,td{text-align:left;padding:5px 12px 5px 0;border-bottom:1px solid var(--line)
     <button id="connect" hidden>Load history from GitHub</button>
     <button id="retrySave" hidden>Retry save</button>
     <button id="moveOld" hidden></button>
+    <span id="syncDetail" hidden></span>
   </div>
 
   <!-- Start desk -->
@@ -154,7 +167,6 @@ th,td{text-align:left;padding:5px 12px 5px 0;border-bottom:1px solid var(--line)
     <section class="panel" aria-label="Lesson plan">
       <h2 id="lessonTitle"></h2>
       <ol id="plan"></ol>
-      <button id="leave">All lessons</button>
       <button id="copy">Copy lesson notes</button>
     </section>
     <section class="panel" aria-label="Class conversation">
@@ -228,7 +240,7 @@ try {
 /* GitHub history, through the viewer's own "GitHub" connector. The page never sees a password or token. */
 const SERVER = 'GitHub', REPO = 'my-classroom-history';
 const SESSION = Math.random().toString(36).slice(2, 10);
-const gh = {mcp:null, owner:'', state:'checking', files:[], message:'', saveError:'', saving:false};
+const gh = {mcp:null, owner:'', state:'checking', files:[], message:'', detail:'', saveError:'', saving:false};
 const syncInfo = new Map();   /* lesson id -> {path, rev, writer, snap} for what GitHub holds */
 const pending = new Set();    /* lessons waiting to be saved */
 
@@ -312,6 +324,8 @@ function renderSync() {
   else if (gh.saving || pending.size) { text = 'Saving to GitHub…'; warn = false; }
   else { text = 'GitHub history is on: ' + gh.owner + '/' + REPO + '. Changes are saved.'; warn = false; }
   $('syncText').textContent = text;
+  $('syncDetail').textContent = gh.state === 'error' ? gh.detail : '';
+  $('syncDetail').hidden = !(gh.state === 'error' && gh.detail);
   $('sync').classList.toggle('warn', warn);
   $('connect').hidden = !(gh.state === 'off' || gh.state === 'error');
   $('retrySave').hidden = !(gh.state === 'ready' && gh.saveError);
@@ -320,9 +334,21 @@ function renderSync() {
   $('moveOld').textContent = 'Move ' + oldIds.size + ' lessons saved in this browser to GitHub';
 }
 
+/* When loading fails, show exactly what Claude lets this page see, so the cause can be found. */
+async function describeConnection(error) {
+  const parts = ['Details to copy: error code ' + ((error && error.code) || 'unknown')];
+  if (error && error.message) parts.push('message "' + String(error.message).slice(0, 160) + '"');
+  try {
+    const {servers} = await gh.mcp.listTools();
+    const found = servers.filter(s => s.kind !== 'artifact');
+    parts.push(found.length ? found.map(s => 'connector "' + s.server + '", status ' + s.authStatus + ', tools: ' + (s.tools.map(t => t.name).join(', ') || 'none')).join('; ') : 'this page sees no connector named ' + SERVER);
+  } catch (e) { parts.push('connector list unavailable (' + ((e && e.code) || 'unknown') + ')'); }
+  return parts.join(' | ');
+}
+
 async function connectGitHub() {
   if (!gh.mcp || gh.state === 'loading') return;
-  gh.state = 'loading'; gh.message = ''; renderSync();
+  gh.state = 'loading'; gh.message = ''; gh.detail = ''; renderSync();
   try {
     const me = await callGitHub('get_me', {});
     const info = [me.payload, me.structuredContent, ...textsOf(me).map(tryJSON)].find(x => x && (x.login || x.Login));
@@ -330,7 +356,7 @@ async function connectGitHub() {
     gh.owner = info.login || info.Login;
     gh.files = await listLessons();
     gh.state = 'ready';
-  } catch (e) { gh.state = 'error'; gh.message = explain(e); }
+  } catch (e) { gh.detail = await describeConnection(e); gh.state = 'error'; gh.message = explain(e); }
   render();
   /* Anything made while GitHub was off, except old browser lessons, is saved now. */
   if (gh.state === 'ready') DB.lessons.filter(l => !oldIds.has(l.id)).forEach(queueSave);
@@ -462,7 +488,8 @@ function renderUsage() {
 function render() {
   const l = lesson();
   renderUsage();
-  $('setup').hidden = !!l; $('room').hidden = !l;
+  $('setup').hidden = !!l; $('room').hidden = !l; $('navbar').hidden = !l;
+  if (l) $('navTitle').textContent = l.title + ' · part ' + (l.part + 1) + ' of ' + l.parts.length;
   $('stop').hidden = !busy;
   if (!l) return renderDesk();
   const p = part();
@@ -484,7 +511,6 @@ function render() {
   ['callSharp','callCurious','simpler','send','mic','newQuestion'].forEach(id => $(id).disabled = busy || !sample || !taught);
   $('restart').disabled = busy || !taught;
   $('next').disabled = busy || l.part === l.parts.length - 1;
-  $('leave').disabled = busy;
 }
 
 /* A lesson id is the time it was made, so it also gives the date. */
@@ -597,6 +623,7 @@ async function run(job) {
     if (code === 'not_granted' || code === 'sampling_disabled') sample = null;
   }
   busy = false; ctl = null; live(null); render(); save();
+  if (goHomeAfter) { goHomeAfter = false; leaveRoom(); }
 }
 function parseJSON(text) {
   const s = String(text).trim();
@@ -857,7 +884,16 @@ $('next').onclick = () => {
   if (!part().say) run(teachPart);
   else if ($('voice').checked) speak(part().log[0], true);
 };
-$('leave').onclick = () => { micPart = null; stopMic(); hush(); DB.current = null; setStatus(''); $('notesBox').hidden = true; $('box').value = ''; render(); };
+let goHomeAfter = false;
+function leaveRoom() {
+  micPart = null; stopMic(); hush(); disarmRestart(); DB.current = null; setStatus('');
+  $('notesBox').hidden = true; $('box').value = ''; render(); window.scrollTo(0, 0);
+}
+/* Home always works. If Claude is still replying, that request is stopped first, then you go home. */
+$('leave').onclick = () => {
+  if (busy) { goHomeAfter = true; if (ctl) ctl.abort(); return; }
+  leaveRoom();
+};
 $('voice').onchange = () => {
   const p = part();
   if ($('voice').checked) { if (p && p.log.length) speak(p.log[p.log.length - 1], true); }

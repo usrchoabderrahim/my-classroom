@@ -28,6 +28,7 @@ If you open the file directly from your computer, you can see the screen, but th
 - A table of recent requests, with totals for the visit and the lesson
 - Lesson history saved in your own private GitHub repo
 - "New question" and "Start this part over" buttons
+- A Home button that stays at the top of the screen during a lesson
 
 ## Set up lesson history
 
