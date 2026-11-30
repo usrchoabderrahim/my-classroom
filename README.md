@@ -23,7 +23,7 @@ If you open the file directly from your computer, you can see the screen, but th
 - Answer checks: "Got it", "Partly there" or "Not yet"
 - PDF page selection, up to 30,000 characters per lesson
 - Optional voice, where the viewer supports it
-- A microphone button to speak your answer, where the viewer supports it
+- Microphone buttons to speak your topic and your answers, where the viewer supports it
 - Under each message, the reported model and an estimate of the tokens
 - A table of recent requests, with totals for the visit and the lesson
 - Lesson history saved in your own private GitHub repo

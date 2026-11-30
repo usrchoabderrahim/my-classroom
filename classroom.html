@@ -80,7 +80,7 @@ body::before{content:"";position:fixed;inset:0 0 auto;height:env(safe-area-inset
 #notesBox{font:12px/1.5 var(--f-mono);min-height:140px}
 .msg .tokens{font:400 12px var(--f-body);color:var(--muted);font-variant-numeric:tabular-nums}
 .seat .model{font-size:12px;font-weight:600;color:var(--c)}
-#mic[aria-pressed="true"]{background:var(--bad);border-color:var(--bad);color:var(--on)}
+#mic[aria-pressed="true"],#goalMic[aria-pressed="true"]{background:var(--bad);border-color:var(--bad);color:var(--on)}
 details.panel{display:block}
 details summary{cursor:pointer;font:700 15px var(--f-head)}
 .scroll{overflow-x:auto}
@@ -139,6 +139,8 @@ th,td{text-align:left;padding:5px 12px 5px 0;border-bottom:1px solid var(--line)
       <div class="field">
         <label for="goal" id="goalLabel">Topic</label>
         <textarea id="goal" maxlength="3000"></textarea>
+        <p class="muted" id="goalLive" aria-live="polite"></p>
+        <div class="bar"><button id="goalMic" aria-pressed="false" hidden>Speak my topic</button><span class="muted" id="goalMicNote">Checking the microphone…</span></div>
       </div>
       <div class="chips" id="chips"></div>
       <div class="field" id="materialField" hidden>
@@ -515,7 +517,7 @@ function render() {
 
 /* A lesson id is the time it was made, so it also gives the date. */
 const dateOf = id => { const d = new Date(parseInt(id, 36)); return isNaN(d) ? '' : d.toLocaleDateString(); };
-function openLesson(id) { DB.current = id; mode = 'answer'; setStatus(''); render(); }
+function openLesson(id) { stopMic(); DB.current = id;mode = 'answer'; setStatus(''); render(); }
 
 async function openFromGitHub(file) {
   if (busy) return;
@@ -556,6 +558,7 @@ function renderDesk() {
   $('materialField').hidden = kind !== 'material';
   countMaterial();
   $('start').disabled = busy || !sample;
+  $('goalMic').disabled = busy;
 }
 
 function messageNode(m) {
@@ -746,7 +749,12 @@ async function classmate(who, signal) {
   } catch (e) { p.log.splice(p.log.indexOf(m), 1); throw e; }
 }
 
+/* If the microphone is still on, wait for the last words before starting. */
 $('start').onclick = () => {
+  if (dictation && dictation.active()) { stopMic().then(startClass); return; }
+  startClass();
+};
+function startClass() {
   const goal = $('goal').value.trim(), text = $('material').value.trim();
   if (kind === 'material' && !text) { setStatus('Add a file or paste the text you want to study.', true); return; }
   if (kind === 'material' && text.length > LIMIT) { setStatus('That is longer than 30,000 characters. Choose fewer pages or a shorter section.', true); return; }
@@ -757,7 +765,7 @@ $('start').onclick = () => {
     $('goal').value = ''; $('material').value = ''; $('file').value = ''; $('pdfRow').hidden = true; pdf = null;
     await teachPart(signal);
   });
-};
+}
 $('teach').onclick = () => { hush(); run(teachPart); };
 
 /* Microphone. The platform turns speech into text; this page only receives the words. */
@@ -768,33 +776,46 @@ const MIC_ERRORS = {
   unavailable:'The microphone is not available here. You can type instead.',
   rate_limited:'The microphone is busy. Try again shortly.'
 };
-$('mic').onclick = () => {
+/* Two places can be spoken into. Words only land while the screen you started on is still open. */
+const MIC_TARGETS = {
+  answer:{button:'mic', box:'box', live:'micLive', label:'Speak my answer', open:() => !!lesson() && part() === micPart},
+  topic:{button:'goalMic', box:'goal', live:'goalLive', label:'Speak my topic', open:() => !lesson()}
+};
+let micTarget = MIC_TARGETS.answer;
+function toggleMic(target) {
   if (!dictation) return;
   if (dictation.active()) { stopMic(); return; }
-  hush(); micPart = part();
+  hush(); micTarget = target; micPart = part();
   /* start() must be called directly from the click, with nothing awaited before it. */
   dictation.start().catch(e => {
     if (e && e.code === 'stopped') return;
     setStatus((e && MIC_ERRORS[e.code]) || 'The microphone failed. You can type instead.', true);
-    if (e && (e.code === 'not_granted' || e.code === 'unavailable')) $('mic').hidden = true;
+    if (e && (e.code === 'not_granted' || e.code === 'unavailable')) $('mic').hidden = $('goalMic').hidden = true;
   });
-};
+}
+$('mic').onclick = () => toggleMic(MIC_TARGETS.answer);
+$('goalMic').onclick = () => toggleMic(MIC_TARGETS.topic);
 function setUpMic(d) {
   dictation = d;
-  $('mic').hidden = !d;
-  $('micNote').textContent = d ? 'Press the button, speak, then check the text before you press Send.' : 'No microphone in this view. You can type, or open this page on claude.ai in Chrome or Edge.';
+  $('mic').hidden = $('goalMic').hidden = !d;
+  const none = 'No microphone in this view. You can type, or open this page on claude.ai in Chrome or Edge.';
+  $('micNote').textContent = d ? 'Press the button, speak, then check the text before you press Send.' : none;
+  $('goalMicNote').textContent = d ? 'Speak, then check the words before you press Start class.' : none;
   if (!d) return;
-  d.onPartial(({text}) => { $('micLive').textContent = text && part() === micPart ? 'Hearing: ' + text : ''; });
+  d.onPartial(({text}) => { $(micTarget.live).textContent = text && micTarget.open() ? 'Hearing: ' + text : ''; });
   d.onFinal(({text}) => {
-    if (part() !== micPart) return;
-    const box = $('box');
-    box.value = (box.value ? box.value + text : text.replace(/^\s+/, '')).slice(0, 12000);
+    if (!micTarget.open()) return;
+    const box = $(micTarget.box);
+    box.value = (box.value ? box.value + text : text.replace(/^\s+/, '')).slice(0, box.maxLength);
   });
   d.onState(({state}) => {
     const on = state !== 'idle';
-    $('mic').setAttribute('aria-pressed', String(on));
-    $('mic').textContent = on ? 'Stop microphone' : 'Speak my answer';
-    if (!on) $('micLive').textContent = '';
+    Object.values(MIC_TARGETS).forEach(t => {
+      const mine = on && t === micTarget;
+      $(t.button).setAttribute('aria-pressed', String(mine));
+      $(t.button).textContent = mine ? 'Stop microphone' : t.label;
+      if (!mine) $(t.live).textContent = '';
+    });
   });
 }
 
