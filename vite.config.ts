@@ -1,19 +1,22 @@
 /// <reference types="vitest/config" />
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
-const API_PORT = Number(process.env.PORT || 8787);
-
-export default defineConfig({
-  plugins: [react()],
-  server: {
-    host: '127.0.0.1',
-    port: 5173,
-    proxy: {
-      '/api': { target: `http://127.0.0.1:${API_PORT}`, changeOrigin: false },
+export default defineConfig(({ mode }) => {
+  // Reads API_PORT from .env too, so the proxy and the server always agree.
+  const env = { ...loadEnv(mode, process.cwd(), ''), ...process.env };
+  const apiPort = Number(env.API_PORT || 8787);
+  return {
+    plugins: [react()],
+    server: {
+      host: '127.0.0.1',
+      port: 5173,
+      proxy: {
+        '/api': { target: `http://127.0.0.1:${apiPort}`, changeOrigin: false },
+      },
     },
-  },
-  test: {
-    include: ['tests/**/*.test.ts'],
-  },
+    test: {
+      include: ['tests/**/*.test.ts'],
+    },
+  };
 });

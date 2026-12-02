@@ -12,7 +12,8 @@ const ENV_NAMES: Record<KeyProvider, string> = { nvidia: 'NVIDIA_API_KEY', openr
 const STORE = resolve('data/keys.json');
 
 export const config = {
-  port: Number(process.env.PORT || 8787),
+  // API_PORT, not PORT: hosts and dev tools often set PORT for the web app itself.
+  port: Number(process.env.API_PORT || 8787),
   host: '127.0.0.1',
   mock: process.argv.includes('--mock') || process.env.MOCK === '1',
 };

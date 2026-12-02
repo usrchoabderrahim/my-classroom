@@ -8,8 +8,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "dev": "concurrently -k -n server,web -c blue,green \"tsx watch server/index.ts\" \"vite\"",
-    "dev:mock": "concurrently -k -n server,web -c blue,green \"tsx watch server/index.ts --mock\" \"vite\"",
+    "dev": "concurrently -k -n server,web -c blue,green \"node --watch --import tsx server/index.ts\" \"vite\"",
+    "dev:mock": "concurrently -k -n server,web -c blue,green \"node --watch --import tsx server/index.ts --mock\" \"vite\"",
     "build": "vite build",
     "start": "tsx server/index.ts",
     "typecheck": "tsc --noEmit",

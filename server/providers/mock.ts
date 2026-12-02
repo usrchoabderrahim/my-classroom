@@ -24,6 +24,7 @@ function lastUser(req: ChatRequest) {
 
 function reply(req: ChatRequest): string {
   const ask = lastUser(req);
+  const all = req.messages.map(m => m.content).join('\n');
   switch (req.purpose) {
     case 'plan':
       return JSON.stringify({
@@ -46,9 +47,9 @@ function reply(req: ChatRequest): string {
     case 'new-question':
       return JSON.stringify({ check: 'Why does binary search fail on an unsorted list? Give a tiny example.', key: 'Halving relies on order; example with a list where the target is in the discarded half.' });
     case 'student':
-      if (/Play Ada/.test(ask)) return 'One thing nobody said: binary search needs random access. On a linked list you cannot jump to the middle cheaply. Would binary search still be fast there?';
-      if (/Play Bo/.test(ask)) return 'Sorry if this is basic, but what does "sorted" mean if the list has words and numbers mixed together?';
-      if (/Play Cy/.test(ask)) return 'How do we know it is about 10 looks for 1,000 names? Is that a guess, or can we prove it?';
+      if (/Play Ada/.test(all)) return 'One thing nobody said: binary search needs random access. On a linked list you cannot jump to the middle cheaply. Would binary search still be fast there?';
+      if (/Play Bo/.test(all)) return 'Sorry if this is basic, but what does "sorted" mean if the list has words and numbers mixed together?';
+      if (/Play Cy/.test(all)) return 'How do we know it is about 10 looks for 1,000 names? Is that a guess, or can we prove it?';
       return 'Where would I actually use this at work, outside of interview questions?';
     default:
       return 'Good question. Think of the list as pages in a book: each look throws away the half that cannot contain your answer. That only works when the pages are in order, which is why sorting comes first. Does that make sense?';

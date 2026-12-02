@@ -128,7 +128,7 @@ serve({ fetch: app.fetch, hostname: config.host, port: config.port }, info => {
   console.log(`My Classroom API on http://${config.host}:${info.port}` + (config.mock ? ' (mock models)' : ''));
   void catalog.refresh().then(() => {
     const t = catalog.teacherChain()[0];
-    console.log(t ? `Teacher model: ${t.provider}/${t.id}` : 'No models yet: add an NVIDIA or OpenRouter key.');
+    console.log(t ? `Teacher model: ${t.id} (${t.provider})` : 'No models yet: add an NVIDIA or OpenRouter key.');
     for (const e of catalog.errors) console.log(`Could not list ${e.provider} models: ${e.message}`);
   });
 });
