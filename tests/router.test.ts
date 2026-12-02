@@ -89,6 +89,22 @@ describe('Router fallback', () => {
     expect(events.some(e => e.type === 'text')).toBe(false);   // JSON tasks are not streamed
   });
 
+  it('rests a model after two bad answers in a row, not after one', async () => {
+    const calls: string[] = [];
+    const router = new Router(() => fakeProvider({
+      a: () => says('not json at all'),
+      b: () => says('{"ok":true}'),
+    }, calls));
+    const run = () => collect(router.run([r('a'), r('b')], req, { signal: signal(), json: true }));
+    await run();
+    expect(router.restingFor('mock', 'a')).toBe(0);
+    await run();
+    expect(router.restingFor('mock', 'a')).toBe(600);
+    calls.length = 0;
+    await run();
+    expect(calls).toEqual(['b']);
+  });
+
   it('reports every attempt when all models fail', async () => {
     const router = new Router(() => fakeProvider({
       a: () => fails(new ProviderError('no_credit', 'insufficient credits', 402)),

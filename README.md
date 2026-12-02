@@ -58,7 +58,7 @@ Every call walks down its list until a model answers:
 | Key refused (401/403) | Rests that provider for 10 minutes |
 | Model gone (404) | Rests that model for 30 minutes |
 | Provider down (5xx), too slow, connection lost | Rests that model for 45 s |
-| Empty reply, or broken JSON on a planning or grading task | Tries the next model at once |
+| Empty reply, or broken JSON on a planning or grading task | Tries the next model at once; after two in a row, rests that model for 10 minutes |
 
 If a model fails after it has started talking, its half reply is thrown away and the next model starts over. The status line says which model failed and which one took over, and each message shows the model that wrote it. OpenRouter's own free router, `openrouter/free`, is the very last try.
 

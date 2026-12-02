@@ -84,14 +84,27 @@ export class Router {
     return until ? Math.ceil((until - t) / 1000) : 0;
   }
 
+  /** Bad answers in a row per model: an empty reply or broken JSON once is luck, twice is a habit. */
+  private strikes = new Map<string, number>();
+
   rest(p: ProviderId, model: string, e: ProviderError) {
+    const key = this.key(p, model);
+    if (e.kind === 'empty' || e.kind === 'invalid_json') {
+      const n = (this.strikes.get(key) ?? 0) + 1;
+      this.strikes.set(key, n);
+      if (n < 2) return;
+      // A model that keeps wasting calls (hidden reasoning eats its tokens, or it ignores the JSON format) rests 10 minutes.
+      this.strikes.delete(key);
+      this.resting.set(key, { until: this.now() + 600_000, kind: e.kind });
+      return;
+    }
     const r = restFor(e);
     if (!r.seconds) return;
     this.resting.set(this.key(p, r.wholeProvider ? '*' : model), { until: this.now() + r.seconds * 1000, kind: e.kind });
   }
 
   /** Forget every rest, e.g. after a new key is saved. */
-  clear() { this.resting.clear(); }
+  clear() { this.resting.clear(); this.strikes.clear(); }
 
   async *run(chain: Ranked[], req: ChatRequest, opts: RunOptions): AsyncGenerator<RouterEvent> {
     const maxAttempts = opts.maxAttempts ?? 6;
@@ -133,6 +146,7 @@ export class Router {
           if (!json) throw new ProviderError('invalid_json', 'The reply was not the JSON the class needs');
           final = json;
         }
+        this.strikes.delete(this.key(m.provider, m.id));
         yield { type: 'done', ...ref, text: final };
         return;
       } catch (e) {
