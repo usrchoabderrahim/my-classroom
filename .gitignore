@@ -1,0 +1,11 @@
+node_modules/
+dist/
+# Your API keys. Never commit them.
+.env
+.env.*
+!.env.example
+data/
+*.log
+.DS_Store
+.taste-skill/
+shots/
